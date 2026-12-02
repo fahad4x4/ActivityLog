@@ -1,0 +1,14 @@
+# نظام وسجلات
+.DS_Store
+Thumbs.db
+*.log
+*.bak
+
+# بيانات تشغيل محلية (لا تُرفع)
+data/other/logs/
+*.jsonl
+*.jsonl.1
+
+# محرر
+.idea/
+.vscode/
