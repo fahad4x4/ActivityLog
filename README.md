@@ -74,6 +74,17 @@ The **Retention & Cleanup** tab exposes:
 Every action is POST-only, CSRF-protected (`al_manage` nonce) and confirmed in
 the browser. Deletions rewrite the JSONL file under an exclusive lock.
 
+**Reads.** A page view streams the log files once and keeps only the rows the
+current page needs (at most 20,000 candidates, i.e. 400 pages of 50), so memory
+stays flat as generations grow — a full 30 MB log renders in ~2 MB of PHP memory.
+
+**Rotation.** The active log rotates at 5 MB, and rotated generations are kept
+as `activitylog.1.jsonl` (newest) down to `activitylog.N.jsonl` (oldest).
+`N` is 5 by default and can be changed with `max_generations` in
+`activitylog-config.json` (1–20). When the limit is reached the oldest
+generation is dropped, so a busy site keeps roughly `N × 5 MB` of history —
+size wins over the retention period when both apply.
+
 ## Security notes
 
 - The page is only reachable through `admin/load.php`, which enforces an

@@ -34,7 +34,7 @@ $i18n = [
 
 	'al_lang_retention'			=> 'Retention period',
 	'al_lang_retention_hint'	=> 'Records older than the selected period are removed automatically (checked at most once a day) and when you save. Choosing "Forever" disables automatic cleanup.',
-	'al_lang_size_note'		=> 'Rotation is based on file size: the active log rotates at 5 MB. This is not a time limit.',
+	'al_lang_size_note'		=> 'Rotation is based on file size: the active log rotates at 5 MB and the 5 previous generations are kept. This is a size limit, not a time limit.',
 	'al_lang_keep_for'			=> 'Keep records for',
 	'al_lang_forever'			=> 'Forever',
 	'al_lang_days'				=> 'days',

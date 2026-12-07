@@ -10,6 +10,8 @@
 if (!defined('IN_GS')) { die('You cannot load this page directly.'); }
 
 define('AL_MAX_BYTES', 5242880); // 5 MB per file before rotation
+define('AL_MAX_GENERATIONS', 5);  // rotated files kept: activitylog.1 … .N (config: max_generations)
+define('AL_SCAN_CANDIDATES', 20000); // rows kept in memory for pagination (bounded read)
 define('AL_CORE_READ_LIMIT', 2000);
 define('AL_PRUNE_PROBABILITY', 20); // 1 in 20 appends
 define('AL_PRUNE_INTERVAL', 86400); // at most one lazy prune per day
@@ -56,18 +58,45 @@ function al_lock_release($fh) {
 }
 
 /**
- * Rotate the active file once it grows past AL_MAX_BYTES.
- * Keeps a single previous file (activitylog.1.jsonl).
- * The caller must hold the plugin lock.
+ * Path of one rotated generation. 1 = newest rotated file.
+ */
+function al_log_gen_file($generation) {
+	return al_log_dir() . 'activitylog.' . (int)$generation . '.jsonl';
+}
+
+/**
+ * How many rotated generations to keep: the config value when it is sane,
+ * otherwise the built-in default.
+ */
+function al_max_generations() {
+	$config = al_config_get();
+	$n = isset($config['max_generations']) ? (int)$config['max_generations'] : AL_MAX_GENERATIONS;
+	if ($n < 1) $n = 1;
+	if ($n > 20) $n = 20;
+	return $n;
+}
+
+/**
+ * Rotate the active file once it grows past AL_MAX_BYTES, keeping N generations:
+ * activitylog.1.jsonl is the newest rotated file and .N the oldest, which is
+ * dropped on the next rotation. The caller must hold the plugin lock.
+ *
+ * rename() replaces the destination on POSIX, and we shift from the oldest end
+ * so no generation is lost by overwriting it.
  */
 function al_log_rotate_if_needed($file) {
 	if (!is_file($file)) return;
 	$size = @filesize($file);
 	if ($size === false || $size < AL_MAX_BYTES) return;
-	$old = al_log_dir() . 'activitylog.1.jsonl';
-	# rename() replaces the destination on POSIX; unlinking first would open a
-	# race where a second request deletes the file the first one just rotated.
-	@rename($file, $old);
+
+	$max = al_max_generations();
+	# drop the oldest generation, then shift .N-1 -> .N … .1 -> .2
+	@unlink(al_log_gen_file($max));
+	for ($i = $max - 1; $i >= 1; $i--) {
+		$from = al_log_gen_file($i);
+		if (is_file($from)) @rename($from, al_log_gen_file($i + 1));
+	}
+	@rename($file, al_log_gen_file(1));
 }
 
 /**
@@ -123,11 +152,13 @@ function al_log_append($event, $target = '', $meta = array(), $user = null, $res
  * read and pruned too, otherwise its records would escape retention.
  */
 function al_log_files() {
-	$dir = al_log_dir();
 	$files = array();
-	$old = $dir . 'activitylog.1.jsonl';
-	$cur = $dir . 'activitylog.jsonl';
-	if (is_file($old)) $files[] = $old;
+	# oldest generation first, then down to .1, then the active file
+	for ($i = al_max_generations(); $i >= 1; $i--) {
+		$gen = al_log_gen_file($i);
+		if (is_file($gen)) $files[] = $gen;
+	}
+	$cur = al_log_dir() . 'activitylog.jsonl';
 	if (is_file($cur)) $files[] = $cur;
 	return $files;
 }
@@ -198,7 +229,7 @@ function al_core_failed_rows($limit = AL_CORE_READ_LIMIT) {
 	$file = al_log_dir() . 'failedlogins.log';
 	if (!is_file($file)) return array();
 
-	$xml = @simplexml_load_file($file, 'SimpleXMLElement', LIBXML_NOCDATA);
+	$xml = @simplexml_load_file($file, 'SimpleXMLElement', LIBXML_NOCDATA | LIBXML_NONET);
 	if (!$xml) return array();
 
 	$rows = array();
@@ -232,13 +263,159 @@ function al_core_failed_rows($limit = AL_CORE_READ_LIMIT) {
 }
 
 /**
+ * Stream every file once and keep only what a single page view needs.
+ *
+ * Rows are decoded, counted and filtered on the fly; only the newest
+ * $page*$per matches are retained (in a bounded heap), so memory stays flat as
+ * the number of rotated generations grows. $AL_SCAN_CANDIDATES caps the depth
+ * that can be paginated in one request.
+ *
+ * @return array rows, total, page, pages, per, stats
+ */
+function al_log_snapshot($filters = array(), $page = 1, $per = 50) {
+	$ev   = isset($filters['event']) ? (string)$filters['event'] : '';
+	$user = isset($filters['user']) ? trim((string)$filters['user']) : '';
+	$from = isset($filters['from']) ? (int)$filters['from'] : 0;
+	$to   = isset($filters['to']) ? (int)$filters['to'] : 0;
+
+	$per = max(1, (int)$per);
+	$page = max(1, (int)$page);
+	$maxPage = max(1, (int)floor(AL_SCAN_CANDIDATES / $per));
+	$page = min($page, $maxPage);
+	$need = $page * $per;
+
+	$total = 0;      # matching rows (plugin + core)
+	$count = 0;      # plugin rows only, used by the stats
+	$oldest = 0;
+	$newest = 0;
+	$seq = 0;
+	$heap = new SplMinHeap();   # [t, seq, raw line]; smallest t falls out first
+
+	$matches = function ($row) use ($ev, $user, $from, $to) {
+		if ($ev !== '' && $row['event'] !== $ev) return false;
+		if ($user !== '' && stripos((string)$row['user'], $user) === false) return false;
+		if ($from > 0 && (int)$row['t'] < $from) return false;
+		if ($to > 0 && (int)$row['t'] > $to) return false;
+		return true;
+	};
+	$keep = function ($t, $seqNo, $line) use ($heap, $need) {
+		$heap->insert(array($t, $seqNo, $line));
+		if ($heap->count() > $need) $heap->extract();
+	};
+
+	foreach (al_log_files() as $path) {
+		$fh = @fopen($path, 'rb');
+		if (!$fh) continue;
+		@flock($fh, LOCK_SH);
+		while (($line = fgets($fh)) !== false) {
+			$line = trim($line);
+			if ($line === '') continue;
+			$row = al_normalize_row(json_decode($line, true));
+			if ($row === null) continue;
+			$seq++;
+			$count++;
+			$t = (int)$row['t'];
+			if ($oldest === 0 || $t < $oldest) $oldest = $t;
+			if ($t > $newest) $newest = $t;
+			if (!$matches($row)) continue;
+			$total++;
+			$keep($t, $seq, $line);
+		}
+		@flock($fh, LOCK_UN);
+		fclose($fh);
+	}
+
+	# Core failed logins are read (bounded) and counted with the same rules.
+	$coreRows = al_core_failed_rows();
+	foreach ($coreRows as $row) {
+		$seq++;
+		if (!$matches($row)) continue;
+		$total++;
+		$keep((int)$row['t'], $seq, json_encode($row, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+	}
+
+	$candidates = array();
+	while (!$heap->isEmpty()) $candidates[] = $heap->extract();
+	# newest first; equal timestamps keep their original file order
+	usort($candidates, function ($a, $b) {
+		if ($a[0] === $b[0]) return $a[1] <=> $b[1];
+		return ($a[0] > $b[0]) ? -1 : 1;
+	});
+
+	$pages = max(1, (int)ceil($total / $per));
+	$page = min($page, $pages);
+	$offset = ($page - 1) * $per;
+	$slice = array_slice($candidates, $offset, $per);
+
+	$rows = array();
+	foreach ($slice as $item) {
+		$row = al_normalize_row(json_decode($item[2], true));
+		if ($row !== null) $rows[] = $row;
+	}
+
+	$size = 0;
+	foreach (al_log_files() as $path) $size += (int)@filesize($path);
+
+	return array(
+		'rows'  => $rows,
+		'total' => $total,
+		'page'  => $page,
+		'pages' => $pages,
+		'per'   => $per,
+		'stats' => array(
+			'count'       => $count,
+			'oldest'      => $oldest,
+			'newest'      => $newest,
+			'size'        => $size,
+			'core_failed' => count($coreRows),
+		),
+	);
+}
+
+/**
+ * Count rows without keeping them: used when only the totals are needed.
+ */
+function al_log_totals() {
+	$count = 0; $oldest = 0; $newest = 0; $size = 0;
+	foreach (al_log_files() as $path) {
+		$size += (int)@filesize($path);
+		$fh = @fopen($path, 'rb');
+		if (!$fh) continue;
+		@flock($fh, LOCK_SH);
+		while (($line = fgets($fh)) !== false) {
+			$line = trim($line);
+			if ($line === '') continue;
+			$row = al_normalize_row(json_decode($line, true));
+			if ($row === null) continue;
+			$count++;
+			$t = (int)$row['t'];
+			if ($oldest === 0 || $t < $oldest) $oldest = $t;
+			if ($t > $newest) $newest = $t;
+		}
+		@flock($fh, LOCK_UN);
+		fclose($fh);
+	}
+	return array('count' => $count, 'oldest' => $oldest, 'newest' => $newest, 'size' => $size);
+}
+
+/**
  * Filter, sort (newest first) and paginate plugin + core records.
  *
  * @param array $filters event, user, from (ts), to (ts)
  * @return array rows, total, page, pages, per
  */
-function al_log_query($filters = array(), $page = 1, $per = 50) {
-	$rows = array_merge(al_log_read(), al_core_failed_rows());
+function al_log_query($filters = array(), $page = 1, $per = 50, $rows = null) {
+	if ($rows === null) {
+		# bounded, single pass: never loads the whole log into memory
+		$snap = al_log_snapshot($filters, $page, $per);
+		return array(
+			'rows'  => $snap['rows'],
+			'total' => $snap['total'],
+			'page'  => $snap['page'],
+			'pages' => $snap['pages'],
+			'per'   => $snap['per'],
+		);
+	}
 
 	$ev   = isset($filters['event']) ? (string)$filters['event'] : '';
 	$user = isset($filters['user']) ? trim((string)$filters['user']) : '';
@@ -336,7 +513,8 @@ function al_log_prune($days) {
  */
 function al_log_clear() {
 	$lock = al_lock_acquire();
-	$count = count(al_log_read());
+	# count by streaming, so clearing a large multi-generation log stays bounded
+	$count = al_log_totals()['count'];
 	foreach (al_log_files() as $file) @unlink($file);
 	al_lock_release($lock);
 	return $count;
@@ -345,8 +523,12 @@ function al_log_clear() {
 /**
  * Summary used by the settings tab.
  */
-function al_log_stats() {
-	$rows = al_log_read();
+function al_log_stats($rows = null, $coreFailed = null) {
+	if ($rows === null) {
+		$totals = al_log_totals();
+		$totals['core_failed'] = $coreFailed !== null ? (int)$coreFailed : count(al_core_failed_rows());
+		return $totals;
+	}
 
 	$oldest = 0;
 	$newest = 0;
@@ -364,7 +546,7 @@ function al_log_stats() {
 		'oldest'      => $oldest,
 		'newest'      => $newest,
 		'size'        => $size,
-		'core_failed' => count(al_core_failed_rows()),
+		'core_failed' => $coreFailed !== null ? (int)$coreFailed : count(al_core_failed_rows()),
 	);
 }
 
@@ -401,7 +583,7 @@ function al_lazy_prune($force = false) {
  * Retention configuration (days). 0 means keep forever.
  */
 function al_config_get() {
-	$defaults = array('retention_days' => 90);
+	$defaults = array('retention_days' => 90, 'max_generations' => AL_MAX_GENERATIONS);
 	$file = al_config_file();
 	if (!is_file($file)) return $defaults;
 
@@ -411,16 +593,23 @@ function al_config_get() {
 	return array_merge($defaults, $data);
 }
 
-function al_config_set($days) {
+function al_config_set($days, $maxGenerations = null) {
 	$days = (int)$days;
 	if ($days < 0) $days = 0;
 	if ($days > 3650) $days = 3650;
+
+	# keep the other settings when only the retention period is written
+	$current = al_config_get();
+	$gens = $maxGenerations === null ? (int)$current['max_generations'] : (int)$maxGenerations;
+	if ($gens < 1) $gens = 1;
+	if ($gens > 20) $gens = 20;
 
 	$file = al_config_file();
 	$dir  = dirname($file);
 	if (!is_dir($dir)) @mkdir($dir, 0755, true);
 
-	$ok = @file_put_contents($file, json_encode(array('retention_days' => $days)), LOCK_EX);
+	$payload = json_encode(array('retention_days' => $days, 'max_generations' => $gens));
+	$ok = @file_put_contents($file, $payload, LOCK_EX);
 	if ($ok !== false) @chmod($file, 0640);
 
 	return $ok !== false;
