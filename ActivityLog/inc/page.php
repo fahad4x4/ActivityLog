@@ -119,9 +119,11 @@ function al_render_page() {
 	);
 	$pageNum = max(1, (int)al_get_scalar('p', '1'));
 
-	$result = al_log_query($filters, $pageNum, 50);
+	# One bounded pass feeds both the table and the stats; nothing loads the
+	# whole log into memory, however many generations exist.
+	$result = al_log_snapshot($filters, $pageNum, 50);
 	$rows   = $result['rows'];
-	$stats  = al_log_stats();
+	$stats  = $result['stats'];
 
 	# base query string used by pagination links
 	$linkParams = array(

@@ -3,7 +3,7 @@
  * Plugin Name: Activity Log
  * Plugin ID: ActivityLog
  * Description: Read-only audit trail of logins, logouts and admin activity, with retention management.
- * Version: 0.1.0
+ * Version: 0.2.0
  * Author: Fahad4x4
  * Author URI: https://github.com/fahad4x4
  */
@@ -20,7 +20,7 @@ require_once(GSPLUGINPATH . 'ActivityLog/inc/store.php');
 register_plugin(
 	$al_id,
 	i18n_r($al_id . '/al_lang_Title'),
-	'0.1.0',
+	'0.2.0',
 	'Fahad4x4',
 	'https://github.com/fahad4x4',
 	i18n_r($al_id . '/al_lang_Description'),
@@ -61,7 +61,12 @@ function al_router() {
 # Hook handlers
 # -------------------------------------------------------
 function al_hook_login_success() {
-	$user = isset($_POST['userid']) ? trim((string)$_POST['userid']) : '';
+	global $USR;
+	# The core lowercases the canonical name into $USR before this hook fires
+	# (login_functions.php:43,72); the raw POST value only differs in case, which
+	# used to split one user into two identities in the log.
+	$user = (isset($USR) && $USR !== '') ? (string)$USR : '';
+	if ($user === '' && isset($_POST['userid'])) $user = trim((string)$_POST['userid']);
 	al_log_append('login_success', '', array(), $user);
 }
 
